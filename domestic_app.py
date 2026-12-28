@@ -19,6 +19,11 @@ st.set_page_config(
     initial_sidebar_state="collapsed"
 )
 
+# 한국 표준시(KST) 기준 현재 연도 1월 ~ 현재월 기본값 생성
+KST = datetime.timezone(datetime.timedelta(hours=9))
+NOW_KST = datetime.datetime.now(KST)
+DEFAULT_PERIOD = f"{NOW_KST.year}.1~{NOW_KST.year}.{NOW_KST.month}"
+
 st.markdown("""
 <style>
     /* 전체 레이아웃 여백 최적화 */
@@ -133,11 +138,11 @@ if 'do_run' not in st.session_state:
 if 'focus_search' not in st.session_state:
     st.session_state.focus_search = False
 
-# --- 입력값 유지를 위한 세션 상태 초기화 (기본값 고정) ---
+# --- 입력값 유지를 위한 세션 상태 초기화 (현재 연도 1월~현재월 자동 세팅) ---
 if 'last_inputs' not in st.session_state:
     st.session_state.last_inputs = {
         'cash': "5,000,000",
-        'period': "2025.1~2026.4",
+        'period': DEFAULT_PERIOD,
         'div': "재투자",
         'etf': "498400, 472150, 498400 + 472150",
         'strat': ["거치식 (일괄 매수)"],
@@ -257,7 +262,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings:
         <div class="cond-summary-bar">
             <span>📊 <b>적용 조건</b></span>
             <span class="cond-pill">💰 {li.get('cash', '5,000,000')}원</span>
-            <span class="cond-pill">📅 {li.get('period', '2025.1~2026.4')}</span>
+            <span class="cond-pill">📅 {li.get('period', DEFAULT_PERIOD)}</span>
             <span class="cond-pill">💵 배당 {li.get('div', '재투자')}</span>
         </div>
         """,
@@ -271,13 +276,13 @@ if st.session_state.show_settings:
     st.title("📈 월배당 ETF 백테스트")
 
     with st.expander("📚 사용 설명서 및 데이터 기준 (터치하여 열기)", expanded=False):
-        st.markdown("""
+        st.markdown(f"""
         ### 🚀 월배당 ETF & 배당풍차 백테스트 가이드
         국내외 월배당 ETF와 **배당풍차(교차 매매)** 전략의 과거 성과를 분석하는 도구입니다.
 
         #### 1️⃣ 투자 환경 설정
         * **초기 총 투자금:** 시뮬레이션 시작 시점의 원금을 입력합니다.
-        * **백테스트 기간:** `2025.1~2026.4` 또는 `2026` 형식으로 설정 가능합니다.
+        * **백테스트 기간:** `{DEFAULT_PERIOD}` 또는 `{NOW_KST.year}` 형식으로 설정 가능합니다.
         * **배당금 처리:** **재투자**(입금 즉시 추가 매수) 또는 **인출(생활비)**(현금 수령) 중 선택합니다.
 
         #### 2️⃣ 종목 및 매수 방식 선택
@@ -367,7 +372,11 @@ if st.session_state.show_settings:
         col1, col2 = st.columns(2)
         with col1:
             cash_input = st.text_input("초기 총 투자금 (원)", key="saved_cash", placeholder="5,000,000")
-            period_input = st.text_input("백테스트 기간 (예: 2025 또는 2025.1~2026.4)", key="saved_period", placeholder="2025.1~2026.4")
+            period_input = st.text_input(
+                f"백테스트 기간 (예: {NOW_KST.year} 또는 {DEFAULT_PERIOD})",
+                key="saved_period",
+                placeholder=DEFAULT_PERIOD
+            )
         with col2:
             etf_input = st.text_input("종목 코드 (최대 4개, 풍차는 + 연결)", key="saved_etf", placeholder="498400, 472150, 498400 + 472150")
 
@@ -481,7 +490,7 @@ if st.session_state.show_settings:
             clean_cash = re.sub(r'[^0-9.]', '', safe_cash)
             INITIAL_CASH = float(clean_cash) if clean_cash else 5000000.0
 
-            safe_period = period_input if period_input and period_input.strip() else "2025.1~2026.4"
+            safe_period = period_input if period_input and period_input.strip() else DEFAULT_PERIOD
             safe_etf = etf_input if etf_input and etf_input.strip() else "498400, 472150, 498400 + 472150"
 
             try:
@@ -497,7 +506,8 @@ if st.session_state.show_settings:
                         start_dt = pd.to_datetime(f"{safe_period.strip()}-01-01")
                         end_dt = pd.to_datetime(f"{safe_period.strip()}-12-31")
             except Exception:
-                start_dt, end_dt = pd.to_datetime("2025-01-01"), pd.to_datetime("2026-04-30")
+                start_dt = pd.to_datetime(f"{NOW_KST.year}-01-01")
+                end_dt = pd.to_datetime(f"{NOW_KST.year}-{NOW_KST.month:02d}-01") + pd.offsets.MonthEnd(0)
 
             raw_target_strs = [t.strip().upper() for t in safe_etf.split(',') if t.strip()][:4]
             targets = []
@@ -1562,7 +1572,6 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
         }
 
         function init() {
-            // 모바일에서는 최신 거래내역을 바로 확인하기 쉽고, 기존과 동일하게 월별은 과거순 기본
             document.getElementById('sort-select-history').value = isMobileInit ? 'desc' : 'asc';
             setSectionTab(sectionTab);
             updateHistoryViewUI();
@@ -1578,7 +1587,6 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                     maintainAspectRatio: false,
                     interaction: { mode: 'nearest', axis: 'x', intersect: false },
                     plugins: {
-                        // 상단 가로 스크롤 컬러 칩이 범례 역할을 대신하여 차트 영역 확보
                         legend: { display: false },
                         tooltip: {
                             padding: 9,
@@ -1652,7 +1660,6 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
 
             renderPills();
 
-            // 선택된 컬러 칩을 가로 스크롤 중앙으로 이동 (부모 세로 스크롤 간섭 없음)
             const pillBar = document.getElementById('chart-pills');
             const activePill = document.getElementById(`pill-${index}`);
             if (pillBar && activePill) {
@@ -1677,7 +1684,6 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                 }
             });
 
-            // 모바일 캐러셀에서 선택된 카드를 가로 중앙 정렬
             const grid = document.getElementById('stat-cards');
             const activeCard = document.getElementById(`card-${index}`);
             if (grid && grid.classList.contains('mobile-carousel') && activeCard) {
@@ -1701,7 +1707,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
 
         function fmtPeriodMobile(p) {
             if (window.innerWidth <= 768 && p && p.length === 7 && p.includes('.')) {
-                return p.slice(2); // 2025.01 -> 25.01
+                return p.slice(2);
             }
             return p;
         }
@@ -1710,7 +1716,6 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
             if (activeKeys.length === 0) return;
             const d = data[activeKeys[currentIndex]];
 
-            // 1. 월별 요약 렌더링
             let monthlyData = d.monthly_summary.slice();
             if (document.getElementById('sort-select-monthly').value === 'desc') monthlyData.reverse();
 
@@ -1728,7 +1733,6 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                 </tr>`;
             }).join('');
 
-            // 2. 상세 거래 내역 렌더링 (페이징 포함)
             let historyData = d.history.slice();
             if (document.getElementById('sort-select-history').value === 'desc') historyData.reverse();
 
