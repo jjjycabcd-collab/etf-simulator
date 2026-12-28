@@ -354,7 +354,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings:
     li = st.session_state.last_inputs
     ref_cc_badge = ""
     if st.session_state.sim_result_data and st.session_state.sim_result_data.get('ref_cc_label'):
-        ref_cc_badge = f'<span class="cond-pill highlight">🔄 생활비 기준: {st.session_state.sim_result_data["ref_cc_label"]}</span>'
+        ref_cc_badge = f'<span class="cond-pill highlight">🔄 생활비 기준: {st.session_state.sim_result_data["ref_cc_label"]} (비교종목 2영업일 전 매도)</span>'
     st.markdown(
         f"""
         <div class="cond-summary-bar">
@@ -383,7 +383,7 @@ if st.session_state.show_settings:
         * **초기 총 투자금:** 시뮬레이션 시작 시점의 원금을 입력합니다.
         * **백테스트 기간:** `{DEFAULT_PERIOD}`, `{NOW_KST.year}`, 또는 `{NOW_KST.year}.1.1~{NOW_KST.year}.12.28` 형식으로 설정 가능합니다.
         * **배당금 처리:** **재투자**(입금 즉시 추가 매수) 또는 **인출(생활비)**(현금 수령) 중 선택합니다.
-        * **일반 종목 생활비 비교(자가배당):** 커버드콜과 일반 종목(삼성전자 등 개별주, KODEX 200 등 일반 ETF)을 함께 선택하고 **인출(생활비)**을 고르면, **첫 번째 커버드콜의 배당 수령일과 인출 금액을 기준**으로 일반 종목도 주식을 자동 매도해 동일 생활비를 인출합니다.
+        * **일반 종목 생활비 비교(T+2 매도 반영):** 커버드콜과 일반 종목(삼성전자 등 개별주, KODEX 200 등 일반 ETF)을 함께 선택하고 **인출(생활비)**을 고르면, **첫 번째 커버드콜의 배당 수령일과 인출 금액을 기준**으로 주식 결제 주기(**매도 후 2영업일 뒤 현금 입금**)를 반영해 배당 수령 **2영업일 전에 주식을 미리 매도**하고 결제일에 맞춰 동일 생활비를 인출합니다.
 
         #### 2️⃣ 종목 및 매수 방식 선택
         * **종목 코드:** 최대 4개 비교 가능 (예: `498400`, `005930`, 풍차 전략은 `498400 + 472150`처럼 `+` 사용)
@@ -399,6 +399,7 @@ if st.session_state.show_settings:
         #### 💡 데이터 한계 및 계산 기준
         * **순수 종가 사용:** 수정주가가 아닌 **실제 거래된 일별 종가(Close)** 기준으로 계산합니다.
         * **배당 기준 시점:** 배당락일(Ex-Dividend Date)에 권리를 획득하며, **실제 현금 입금은 4일 뒤** 반영됩니다.
+        * **일반 종목 매도 결제:** 매도 체결일로부터 **2영업일(T+2 거래일) 후** 매도대금이 현금잔고로 입금되어 인출에 사용됩니다.
         * **풍차 매도 시점:** 배당락일 다음 거래일에 전량 매도 후 다음 종목으로 교체합니다.
         """)
 
@@ -652,6 +653,7 @@ if st.session_state.show_settings:
                 st.stop()
 
             all_trading_dates = sorted(list(set(d for p, _ in target_raw_data.values() for d in p.index)))
+            date_to_idx = {d: idx for idx, d in enumerate(all_trading_dates)}
             processed_data = {
                 tk: (p.reindex(all_trading_dates).ffill(), d.reindex(all_trading_dates).fillna(0.0))
                 for tk, (p, d) in target_raw_data.items()
@@ -717,6 +719,27 @@ if st.session_state.show_settings:
                         or {}
                     )
 
+                # T+2 결제 반영: 기준 커버드콜 배당 수령일보다 2영업일(거래일) 앞서 매도 스케줄 구성
+                sell_plan_by_date = {}
+                if is_synthetic_withdraw and ref_withdraw_schedule:
+                    for p_date, w_amt in sorted(ref_withdraw_schedule.items()):
+                        if w_amt <= 0 or p_date not in date_to_idx:
+                            continue
+                        p_idx = date_to_idx[p_date]
+                        sell_idx = max(0, p_idx - 2)
+                        settle_idx = min(len(all_trading_dates) - 1, sell_idx + 2)
+                        w_idx = max(p_idx, settle_idx)
+
+                        s_date = all_trading_dates[sell_idx]
+                        stl_date = all_trading_dates[settle_idx]
+                        w_date = all_trading_dates[w_idx]
+
+                        sell_plan_by_date.setdefault(s_date, []).append({
+                            'settle_date': stl_date,
+                            'withdraw_date': w_date,
+                            'target_amt': float(w_amt)
+                        })
+
                 is_windmill_split = is_windmill and strat in ["일괄 매수", "분할 매수 (4분할)", "분할 매수 (6분할)"]
 
                 if is_windmill_split:
@@ -736,11 +759,15 @@ if st.session_state.show_settings:
                         invest_dates_set = set(temp_s.groupby([temp_s.index.year, temp_s.index.month]).head(1).index)
 
                 reserve_cash, available_cash, staged_cash = (0.0, 0.0, INITIAL_CASH) if is_windmill_split else (INITIAL_CASH, 0.0, 0.0)
+                unsettled_cash = 0.0
                 total_shares, total_withdrawn, total_dividend = 0, 0.0, 0.0
                 total_realized_profit = 0.0
 
                 history, summary, asset_by_date, monthly_data = [], [], {}, {}
                 recorded_payouts = {}
+                pending_settlements = {}  # settle_date -> list of {'amount', 'ticker', 'price', 'shares'}
+                pending_withdrawals = {}  # withdraw_date -> target_amount
+
                 prev_asset = INITIAL_CASH
                 reinvest_flag, windmill_swap_pending, pending_profit_reinvest = False, False, False
                 current_idx = 0
@@ -760,7 +787,7 @@ if st.session_state.show_settings:
                     future_div_dates = b_div_series[(b_div_series.index > from_date) & (b_div_series > 0)].index
                     if len(future_div_dates) > 0:
                         target_date = future_div_dates[0]
-                        target_idx = all_trading_dates.index(target_date)
+                        target_idx = date_to_idx[target_date]
                         end_idx = max(from_idx, target_idx - 1)
                     else:
                         end_idx = min(len(all_trading_dates) - 1, from_idx + 20)
@@ -790,6 +817,20 @@ if st.session_state.show_settings:
                             'end_asset': 0.0, 'end_price': 0.0
                         }
 
+                    # 1) T+2 매도 결제 대금 입금 처리 (2영업일 전 매도분 정산)
+                    if date in pending_settlements:
+                        for stl in pending_settlements.pop(date):
+                            stl_amt = float(stl['amount'])
+                            unsettled_cash = max(0.0, unsettled_cash - stl_amt)
+                            available_cash += stl_amt
+                            history.append({
+                                '날짜': date.strftime('%Y/%m/%d'), '구분': '매도대금(입금)', '종목': stl['ticker'],
+                                '단가': float(stl['price']), '수량': int(stl['shares']), '거래금액': stl_amt,
+                                '현금잔고': float(reserve_cash + available_cash + staged_cash),
+                                '미결제현금': float(unsettled_cash),
+                                '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
+                            })
+
                     if windmill_swap_pending:
                         sell_amount = total_shares * price
                         realized_profit = sell_amount - (total_shares * avg_buy_price)
@@ -799,7 +840,8 @@ if st.session_state.show_settings:
                             '날짜': date.strftime('%Y/%m/%d'), '구분': '풍차매도', '종목': current_ticker,
                             '단가': float(price), '수량': int(total_shares), '거래금액': float(sell_amount),
                             '현금잔고': float(reserve_cash + available_cash + staged_cash + sell_amount),
-                            '총자산': float(reserve_cash + available_cash + staged_cash + sell_amount)
+                            '미결제현금': float(unsettled_cash),
+                            '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + sell_amount)
                         })
                         total_shares = 0
                         avg_buy_price = 0.0
@@ -818,6 +860,7 @@ if st.session_state.show_settings:
                             reinvest_flag = True
                         windmill_swap_pending = False
 
+                    # 2) 배당락일 배당 권리 발생 확인 (실제 입금은 +4일 뒤)
                     div = processed_data[current_ticker][1][date]
                     if div > 0 and total_shares > 0:
                         div_amount = total_shares * float(div)
@@ -835,6 +878,7 @@ if st.session_state.show_settings:
                         if is_windmill:
                             windmill_swap_pending = True
 
+                    # 3) 배당금 실제 입금 또는 인출 처리
                     if date in pending_dividends:
                         for p_div in pending_dividends[date]:
                             amt = float(p_div['amount'])
@@ -860,9 +904,27 @@ if st.session_state.show_settings:
                                 '날짜': date.strftime('%Y/%m/%d'), '구분': action_gubun, '종목': p_div['ticker'],
                                 '단가': p_div['div_per_share'], '수량': p_div['shares'], '거래금액': amt,
                                 '현금잔고': float(reserve_cash + available_cash + staged_cash),
-                                '총자산': float(reserve_cash + available_cash + staged_cash + (total_shares * price))
+                                '미결제현금': float(unsettled_cash),
+                                '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
                             })
 
+                    # 4) 당일 예정된 비커버드콜 비교 종목 생활비 인출 실행 (T+2 결제 완료 후 출금)
+                    if is_synthetic_withdraw and date in pending_withdrawals:
+                        target_w_today = float(pending_withdrawals.pop(date))
+                        withdraw_amt = min(available_cash, target_w_today)
+                        if withdraw_amt > 0:
+                            available_cash -= withdraw_amt
+                            total_withdrawn += withdraw_amt
+                            monthly_data[month_str]['withdrawn_total'] += withdraw_amt
+                            history.append({
+                                '날짜': date.strftime('%Y/%m/%d'), '구분': '생활비(인출)', '종목': current_ticker,
+                                '단가': float(price), '수량': int(total_shares), '거래금액': float(withdraw_amt),
+                                '현금잔고': float(reserve_cash + available_cash + staged_cash),
+                                '미결제현금': float(unsettled_cash),
+                                '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
+                            })
+
+                    # 5) 정기/일괄/분할 매수 실행 (예약된 생활비 인출용 현금은 보호)
                     if not is_windmill_split and date in invest_dates_set:
                         reserve_cash -= (INITIAL_CASH / len(invest_dates_set))
                         available_cash += (INITIAL_CASH / len(invest_dates_set))
@@ -884,12 +946,18 @@ if st.session_state.show_settings:
                                     '날짜': date.strftime('%Y/%m/%d'), '구분': gubun_text, '종목': current_ticker,
                                     '단가': float(price), '수량': shares_to_buy, '거래금액': float(cost),
                                     '현금잔고': float(reserve_cash + available_cash + staged_cash),
-                                    '총자산': float(reserve_cash + available_cash + staged_cash + (total_shares * price))
+                                    '미결제현금': float(unsettled_cash),
+                                    '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
                                 })
 
                     if not is_windmill_split:
-                        if (date in invest_dates_set or reinvest_flag) and not pd.isna(price) and available_cash >= price:
-                            shares_to_buy = int(available_cash // price)
+                        earmarked_cash = 0.0
+                        if is_synthetic_withdraw and pending_withdrawals:
+                            earmarked_cash = max(0.0, sum(pending_withdrawals.values()) - unsettled_cash)
+                        buyable_cash = max(0.0, available_cash - earmarked_cash)
+
+                        if (date in invest_dates_set or reinvest_flag) and not pd.isna(price) and buyable_cash >= price:
+                            shares_to_buy = int(buyable_cash // price)
                             if shares_to_buy > 0:
                                 cost = shares_to_buy * price
                                 available_cash -= cost
@@ -907,13 +975,93 @@ if st.session_state.show_settings:
                                     '날짜': date.strftime('%Y/%m/%d'), '구분': gubun_text, '종목': current_ticker,
                                     '단가': float(price), '수량': shares_to_buy, '거래금액': float(cost),
                                     '현금잔고': float(reserve_cash + available_cash),
-                                    '총자산': float(reserve_cash + available_cash + (total_shares * price))
+                                    '미결제현금': float(unsettled_cash),
+                                    '총자산': float(reserve_cash + available_cash + unsettled_cash + (total_shares * price))
                                 })
                         reinvest_flag = False
 
+                    # 6) 비커버드콜 비교 종목 2영업일 전 선매도 실행 (D+2 입금 후 인출 예약)
+                    if is_synthetic_withdraw and date in sell_plan_by_date and not pd.isna(price) and price > 0:
+                        for plan in sell_plan_by_date[date]:
+                            stl_date = plan['settle_date']
+                            w_date = plan['withdraw_date']
+                            target_w_amt = float(plan['target_amt'])
+
+                            future_stl = sum(
+                                item['amount']
+                                for s_dt, items in pending_settlements.items()
+                                if s_dt <= w_date
+                                for item in items
+                            )
+                            future_own_div = sum(
+                                item['amount']
+                                for p_dt, items in pending_dividends.items()
+                                if date < p_dt <= w_date
+                                for item in items
+                            )
+                            future_w = sum(
+                                amt
+                                for pw_dt, amt in pending_withdrawals.items()
+                                if pw_dt <= w_date
+                            )
+                            projected_cash = max(0.0, available_cash + future_stl + future_own_div - future_w)
+
+                            if projected_cash < target_w_amt and total_shares > 0:
+                                shortfall = target_w_amt - projected_cash
+                                shares_to_sell = min(int(total_shares), int(math.ceil(shortfall / float(price))))
+                                if shares_to_sell > 0:
+                                    sell_amount = float(shares_to_sell * price)
+                                    realized_profit = sell_amount - (shares_to_sell * avg_buy_price)
+                                    total_realized_profit += realized_profit
+                                    total_shares -= shares_to_sell
+                                    if total_shares == 0:
+                                        avg_buy_price = 0.0
+                                    monthly_data[month_str]['sold_shares'] += shares_to_sell
+
+                                    if stl_date > date:
+                                        unsettled_cash += sell_amount
+                                        pending_settlements.setdefault(stl_date, []).append({
+                                            'amount': sell_amount,
+                                            'ticker': current_ticker,
+                                            'price': float(price),
+                                            'shares': int(shares_to_sell)
+                                        })
+                                    else:
+                                        available_cash += sell_amount
+
+                                    history.append({
+                                        '날짜': date.strftime('%Y/%m/%d'), '구분': '생활비매도', '종목': current_ticker,
+                                        '단가': float(price), '수량': int(shares_to_sell), '거래금액': sell_amount,
+                                        '현금잔고': float(reserve_cash + available_cash + staged_cash),
+                                        '미결제현금': float(unsettled_cash),
+                                        '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
+                                    })
+
+                            if w_date > date:
+                                pending_withdrawals[w_date] = pending_withdrawals.get(w_date, 0.0) + target_w_amt
+                            else:
+                                withdraw_amt = min(available_cash, target_w_amt)
+                                if withdraw_amt > 0:
+                                    available_cash -= withdraw_amt
+                                    total_withdrawn += withdraw_amt
+                                    monthly_data[month_str]['withdrawn_total'] += withdraw_amt
+                                    history.append({
+                                        '날짜': date.strftime('%Y/%m/%d'), '구분': '생활비(인출)', '종목': current_ticker,
+                                        '단가': float(price), '수량': int(total_shares), '거래금액': float(withdraw_amt),
+                                        '현금잔고': float(reserve_cash + available_cash + staged_cash),
+                                        '미결제현금': float(unsettled_cash),
+                                        '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
+                                    })
+
+                    # 7) 수익확정 익일 재매수 (예약된 생활비 인출용 현금은 보호)
                     if pending_profit_reinvest and not pd.isna(price) and not is_windmill_split:
-                        if available_cash >= price:
-                            shares_to_buy = int(available_cash // price)
+                        earmarked_cash = 0.0
+                        if is_synthetic_withdraw and pending_withdrawals:
+                            earmarked_cash = max(0.0, sum(pending_withdrawals.values()) - unsettled_cash)
+                        buyable_cash = max(0.0, available_cash - earmarked_cash)
+
+                        if buyable_cash >= price:
+                            shares_to_buy = int(buyable_cash // price)
                             if shares_to_buy > 0:
                                 cost = shares_to_buy * price
                                 available_cash -= cost
@@ -926,47 +1074,12 @@ if st.session_state.show_settings:
                                     '날짜': date.strftime('%Y/%m/%d'), '구분': '🔄수익확정 재매수', '종목': current_ticker,
                                     '단가': float(price), '수량': shares_to_buy, '거래금액': float(cost),
                                     '현금잔고': float(reserve_cash + available_cash + staged_cash),
-                                    '총자산': float(reserve_cash + available_cash + staged_cash + (total_shares * price))
+                                    '미결제현금': float(unsettled_cash),
+                                    '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
                                 })
                         pending_profit_reinvest = False
 
-                    # 기준 커버드콜 배당 수령 시점에 맞춰 비커버드콜 종목 주식 매도 및 동일 생활비 인출
-                    if is_synthetic_withdraw and date in ref_withdraw_schedule and not pd.isna(price) and price > 0:
-                        target_withdraw_amt = float(ref_withdraw_schedule[date])
-                        if target_withdraw_amt > 0:
-                            if available_cash < target_withdraw_amt and total_shares > 0:
-                                shortfall = target_withdraw_amt - available_cash
-                                shares_to_sell = min(int(total_shares), int(math.ceil(shortfall / float(price))))
-                                if shares_to_sell > 0:
-                                    sell_amount = float(shares_to_sell * price)
-                                    realized_profit = sell_amount - (shares_to_sell * avg_buy_price)
-                                    total_realized_profit += realized_profit
-                                    total_shares -= shares_to_sell
-                                    if total_shares == 0:
-                                        avg_buy_price = 0.0
-                                    available_cash += sell_amount
-                                    monthly_data[month_str]['sold_shares'] += shares_to_sell
-
-                                    history.append({
-                                        '날짜': date.strftime('%Y/%m/%d'), '구분': '생활비매도', '종목': current_ticker,
-                                        '단가': float(price), '수량': int(shares_to_sell), '거래금액': sell_amount,
-                                        '현금잔고': float(reserve_cash + available_cash + staged_cash),
-                                        '총자산': float(reserve_cash + available_cash + staged_cash + (total_shares * price))
-                                    })
-
-                            withdraw_amt = min(available_cash, target_withdraw_amt)
-                            if withdraw_amt > 0:
-                                available_cash -= withdraw_amt
-                                total_withdrawn += withdraw_amt
-                                monthly_data[month_str]['withdrawn_total'] += withdraw_amt
-
-                                history.append({
-                                    '날짜': date.strftime('%Y/%m/%d'), '구분': '생활비(인출)', '종목': current_ticker,
-                                    '단가': float(price), '수량': int(total_shares), '거래금액': float(withdraw_amt),
-                                    '현금잔고': float(reserve_cash + available_cash + staged_cash),
-                                    '총자산': float(reserve_cash + available_cash + staged_cash + (total_shares * price))
-                                })
-
+                    # 8) 목표 수익 달성 시 수익실현 매도
                     if pt_val > 0.0:
                         if total_shares > 0 and avg_buy_price > 0:
                             current_return = (price - avg_buy_price) / avg_buy_price
@@ -985,7 +1098,8 @@ if st.session_state.show_settings:
                                         '날짜': date.strftime('%Y/%m/%d'), '구분': f'🎯수익실현({pt_percent_str})', '종목': current_ticker,
                                         '단가': float(price), '수량': int(total_shares), '거래금액': float(sell_amount),
                                         '현금잔고': float(reserve_cash + available_cash + staged_cash + sell_amount),
-                                        '총자산': float(reserve_cash + available_cash + staged_cash + sell_amount)
+                                        '미결제현금': float(unsettled_cash),
+                                        '총자산': float(reserve_cash + available_cash + staged_cash + unsettled_cash + sell_amount)
                                     })
 
                                     if is_windmill_split:
@@ -1006,7 +1120,7 @@ if st.session_state.show_settings:
                                         avg_buy_price = 0.0
                                         pending_profit_reinvest = True
 
-                    cur_asset = float(reserve_cash + available_cash + staged_cash + (total_shares * price))
+                    cur_asset = float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * price))
                     monthly_data[month_str]['end_asset'] = cur_asset
                     monthly_data[month_str]['end_price'] = float(price)
                     if date.strftime('%Y/%m/%d') in chart_labels:
@@ -1022,11 +1136,15 @@ if st.session_state.show_settings:
                     if first_cc_fallback_schedule is None:
                         first_cc_fallback_schedule = recorded_payouts
 
-                last_eval_asset = float(reserve_cash + available_cash + staged_cash + (total_shares * float(processed_data[current_ticker][0][all_trading_dates[-1]])))
+                last_price = float(processed_data[current_ticker][0][all_trading_dates[-1]])
+                last_eval_asset = float(reserve_cash + available_cash + staged_cash + unsettled_cash + (total_shares * last_price))
                 history.append({
                     '날짜': all_trading_dates[-1].strftime('%Y/%m/%d'), '구분': '최종평가', '종목': current_ticker,
-                    '단가': float(processed_data[current_ticker][0][all_trading_dates[-1]]), '수량': int(total_shares),
-                    '거래금액': 0.0, '현금잔고': float(reserve_cash + available_cash + staged_cash), '총자산': last_eval_asset
+                    '단가': last_price, '수량': int(total_shares),
+                    '거래금액': 0.0,
+                    '현금잔고': float(reserve_cash + available_cash + staged_cash),
+                    '미결제현금': float(unsettled_cash),
+                    '총자산': last_eval_asset
                 })
 
                 monthly_list, prev_m_asset = [], INITIAL_CASH
@@ -1730,7 +1848,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                 const realizedColor = item.total_realized_profit > 0 ? '#dc2626' : (item.total_realized_profit < 0 ? '#2563eb' : '#475569');
                 const realizedSign = item.total_realized_profit > 0 ? '+' : '';
                 const refNoteHtml = (item.is_synthetic_withdraw && item.ref_cc_name)
-                    ? `<div class="ref-note">🔄 ${item.ref_cc_name} 인출 기준 주식 매도</div>`
+                    ? `<div class="ref-note">🔄 ${item.ref_cc_name} 인출 기준 (2영업일 전 매도·결제 반영)</div>`
                     : '';
                 const withdrawnRowHtml = isWithdrawal
                     ? `<div class="card-row"><span>총 인출금</span><span style="color:#c2410c; font-weight:700;">${fmt(item.total_withdrawn)}</span></div>`
@@ -2006,7 +2124,10 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                     const bClass = getBadgeClass(h.구분);
                     const isDiv = h.구분.includes('배당금');
                     const isEval = h.구분.includes('최종평가');
+                    const isLivingSell = h.구분 === '생활비매도';
+                    const isSettleDeposit = h.구분 === '매도대금(입금)';
                     const isLivingWithdraw = h.구분 === '생활비(인출)';
+                    const unsettled = h.미결제현금 || 0;
 
                     let unitText = '';
                     let amtText = '';
@@ -2016,12 +2137,24 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                         unitText = `기준 배당 매칭 인출 (잔여 ${h.수량.toLocaleString()}주)`;
                         amtText = `-${fmt(h.거래금액)}`;
                         amtColor = '#c2410c';
+                    } else if (isLivingSell) {
+                        unitText = `단가 ${fmt(h.단가)} × ${h.수량.toLocaleString()}주 (2영업일 후 입금)`;
+                        amtText = fmt(h.거래금액);
+                        amtColor = '#1d4ed8';
+                    } else if (isSettleDeposit) {
+                        unitText = `T+2 결제 입금 (${fmt(h.단가)} × ${h.수량.toLocaleString()}주)`;
+                        amtText = `+${fmt(h.거래금액)}`;
+                        amtColor = '#15803d';
                     } else {
                         const unitLabel = isDiv ? '주당 분배금' : (isEval ? '평가단가' : '단가');
                         unitText = `${unitLabel} ${fmt(h.단가)} × ${h.수량.toLocaleString()}주`;
                         amtText = h.거래금액 > 0 ? ((isDiv ? '+' : '') + fmt(h.거래금액)) : '보유 평가';
                         amtColor = isDiv ? '#d97706' : (h.구분.includes('수익실현') || h.구분.includes('매도') ? '#1d4ed8' : '#0f172a');
                     }
+
+                    const cashFootText = unsettled > 0
+                        ? `현금 ${fmt(h.현금잔고)} (미결제 +${fmt(unsettled)})`
+                        : `현금 ${fmt(h.현금잔고)}`;
 
                     return `<div class="h-card">
                         <div class="h-top">
@@ -2036,7 +2169,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                             <span class="h-amt" style="color:${amtColor};">${amtText}</span>
                         </div>
                         <div class="h-foot">
-                            <span>현금 ${fmt(h.현금잔고)}</span>
+                            <span>${cashFootText}</span>
                             <span>총자산 <strong style="color:#0f172a;">${fmt(h.총자산)}</strong></span>
                         </div>
                     </div>`;
@@ -2044,11 +2177,21 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
             } else {
                 document.getElementById('tbody').innerHTML = visibleHistory.map(h => {
                     const isLivingWithdraw = h.구분 === '생활비(인출)';
+                    const isSettleDeposit = h.구분 === '매도대금(입금)';
+                    const unsettled = h.미결제현금 || 0;
+
                     const unitCol = isLivingWithdraw ? '-' : fmt(h.단가);
                     const qtyCol = isLivingWithdraw ? `잔여 ${h.수량.toLocaleString()}` : h.수량.toLocaleString();
-                    const amtCol = isLivingWithdraw
-                        ? `<span style="color:#c2410c;">-${fmt(h.거래금액)}</span>`
-                        : (h.거래금액 > 0 ? fmt(h.거래금액) : '-');
+                    let amtCol = h.거래금액 > 0 ? fmt(h.거래금액) : '-';
+                    if (isLivingWithdraw) {
+                        amtCol = `<span style="color:#c2410c;">-${fmt(h.거래금액)}</span>`;
+                    } else if (isSettleDeposit) {
+                        amtCol = `<span style="color:#15803d;">+${fmt(h.거래금액)}</span>`;
+                    }
+
+                    const cashCol = unsettled > 0
+                        ? `${fmt(h.현금잔고)} <span style="font-size:11px; color:#64748b;">(+미결제 ${fmt(unsettled)})</span>`
+                        : fmt(h.현금잔고);
 
                     return `<tr>
                         <td>${h.날짜}</td>
@@ -2057,7 +2200,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                         <td>${unitCol}</td>
                         <td>${qtyCol}</td>
                         <td style="font-weight:600;">${amtCol}</td>
-                        <td>${fmt(h.현금잔고)}</td>
+                        <td>${cashCol}</td>
                         <td><strong>${fmt(h.총자산)}</strong></td>
                     </tr>`;
                 }).join('');
@@ -2087,7 +2230,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
             if (type.includes('배당재투자') || type.includes('재매수')) return 'reinvest';
             if (type.includes('월말평가')) return 'eval-month';
             if (type.includes('배당금(인출)') || type.includes('생활비(인출)')) return 'withdraw';
-            if (type.includes('배당금(입금)')) return 'div';
+            if (type.includes('배당금(입금)') || type.includes('매도대금(입금)')) return 'div';
             if (type.includes('최종평가')) return 'eval';
             return 'buy';
         }
