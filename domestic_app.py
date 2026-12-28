@@ -1,4 +1,5 @@
 import sys
+import math
 import pandas as pd
 import re
 import json
@@ -91,6 +92,11 @@ st.markdown("""
         color: #1e293b;
         font-size: 12px;
     }
+    .cond-pill.highlight {
+        background: #fff7ed;
+        border-color: #fed7aa;
+        color: #c2410c;
+    }
 
     /* 모바일 전용 최적화 (768px 이하) */
     @media (max-width: 768px) {
@@ -179,7 +185,7 @@ def load_all_tickers():
         if df_list:
             df = df_list[0]
             for _, row in df.iterrows():
-                code = str(row['종목코드']).zfill(6)
+                code = str(row['종목코드']).zfill(6).upper()
                 tickers[code] = row['회사명']
     except Exception:
         tickers.update({"005930": "삼성전자", "000660": "SK하이닉스"})
@@ -188,47 +194,136 @@ def load_all_tickers():
         headers = {'User-Agent': 'Mozilla/5.0'}
         res = requests.get("https://finance.naver.com/api/sise/etfItemList.nhn", headers=headers, timeout=5)
         if res.status_code == 200:
-            for item in res.json().get('result', {}).get('etfItemList', []):
-                tickers[item['itemcode']] = item['itemname']
+            try:
+                data_json = res.json()
+            except Exception:
+                data_json = json.loads(res.content.decode('cp949', errors='replace'))
+            for item in data_json.get('result', {}).get('etfItemList', []):
+                tickers[str(item['itemcode']).strip().upper()] = item['itemname']
     except Exception:
         pass
     return tickers
 
 ALL_TICKERS = load_all_tickers()
 
+# 커버드콜 판별용 키워드 및 대표 종목코드
+KNOWN_CC_TICKERS = {
+    "498400", "475720", "472150", "0219E0", "441680", "441640", "458760",
+    "476800", "480020", "480030", "483280", "483290", "486290", "490590",
+    "491620", "493420", "494300", "289480", "166400",
+    "JEPI", "JEPQ", "QYLD", "XYLD", "RYLD", "DIVO", "QDVO", "IDVO",
+    "SVOL", "TLTW", "LQDW", "HYGW", "FEPI", "AIPI", "CEPI",
+    "QDTE", "XDTE", "RDTE", "YMAX", "YMAG", "TSLY", "NVDY", "CONY",
+    "MSTY", "AMZY", "APLY", "GOOY", "MSFO", "SPYI", "QQQI", "IWMI",
+    "GPIQ", "GPIX", "ISPY", "IQQQ"
+}
+
+CC_KEYWORDS = (
+    "커버드콜", "타겟위클리", "타겟데일리", "위클리커버드", "데일리커버드",
+    "프리미엄인컴", "옵션인컴",
+    "covered call", "covered", "buywrite", "buy-write",
+    "option income", "premium income", "target weekly", "target daily", "yieldmax"
+)
+
 # ==========================================
 # 함수 정의부 및 콜백
 # ==========================================
+def is_krx_ticker(code):
+    if not code:
+        return False
+    c = code.strip().upper()
+    return len(c) == 6 and c[0].isdigit() and c.isalnum()
+
 @st.cache_data(ttl=86400)
 def get_stock_info(code):
     if not code:
         return ""
-    if code in ALL_TICKERS:
-        return f"{ALL_TICKERS[code]}({code})"
+    c = code.strip().upper()
+    if c in ALL_TICKERS:
+        return f"{ALL_TICKERS[c]}({c})"
     try:
-        check_code = f"{code}.KS" if code.isdigit() else code
+        check_code = f"{c}.KS" if is_krx_ticker(c) else c
         ticker = yf.Ticker(check_code)
         name = ticker.info.get('shortName', None)
-        if name is None and code.isdigit():
-            check_code = f"{code}.KQ"
+        if name is None and is_krx_ticker(c):
+            check_code = f"{c}.KQ"
             ticker = yf.Ticker(check_code)
-            name = ticker.info.get('shortName', code)
-        return f"{name}({code.upper()})"
+            name = ticker.info.get('shortName', c)
+        return f"{name}({c})" if name else c
     except Exception:
-        return code.upper()
+        return c
+
+@st.cache_data(ttl=86400)
+def is_covered_call_ticker(code):
+    if not code:
+        return False
+    c = code.strip().upper()
+    if c in KNOWN_CC_TICKERS:
+        return True
+    if c in ALL_TICKERS:
+        low_kr_name = ALL_TICKERS[c].lower()
+        return any(kw in low_kr_name for kw in CC_KEYWORDS)
+    info_str = get_stock_info(c).lower()
+    if any(kw in info_str for kw in CC_KEYWORDS):
+        return True
+    try:
+        check_code = f"{c}.KS" if is_krx_ticker(c) else c
+        t_info = yf.Ticker(check_code).info
+        full_nm = f"{t_info.get('shortName', '')} {t_info.get('longName', '')}".lower()
+        if any(kw in full_nm for kw in CC_KEYWORDS):
+            return True
+    except Exception:
+        pass
+    return False
+
+def is_covered_call_target(ticker_expr):
+    parts = [tk.strip().upper() for tk in ticker_expr.split('+') if tk.strip()]
+    return any(is_covered_call_ticker(tk) for tk in parts)
+
+def parse_period_range(period_str):
+    def parse_bound(s, is_end=False):
+        s_clean = re.sub(r'[/\-]', '.', s.strip()).strip('.')
+        parts = [p.strip() for p in s_clean.split('.') if p.strip()]
+        if len(parts) == 1:
+            yr = int(parts[0])
+            return pd.Timestamp(year=yr, month=12, day=31) if is_end else pd.Timestamp(year=yr, month=1, day=1)
+        elif len(parts) == 2:
+            yr, mo = int(parts[0]), int(parts[1])
+            dt = pd.Timestamp(year=yr, month=mo, day=1)
+            return dt + pd.offsets.MonthEnd(0) if is_end else dt
+        else:
+            yr, mo, dy = int(parts[0]), int(parts[1]), int(parts[2])
+            return pd.Timestamp(year=yr, month=mo, day=dy)
+
+    if '~' in period_str:
+        s_str, e_str = period_str.split('~', 1)
+        start_dt = parse_bound(s_str, is_end=False)
+        end_dt = parse_bound(e_str, is_end=True)
+    else:
+        start_dt = parse_bound(period_str, is_end=False)
+        end_dt = parse_bound(period_str, is_end=True)
+
+    if end_dt < start_dt:
+        start_dt, end_dt = end_dt, start_dt
+    return start_dt, end_dt
 
 def fetch_prices_and_dividends(code, start_date, end_date):
     try:
-        ticker_code = f"{code}.KS" if code.isdigit() else code
+        c = code.strip().upper()
+        yf_end = end_date + pd.Timedelta(days=1)
+        ticker_code = f"{c}.KS" if is_krx_ticker(c) else c
         ticker = yf.Ticker(ticker_code)
-        df = ticker.history(start=start_date, end=end_date, auto_adjust=False)
-        if df.empty and code.isdigit():
-            ticker_code = f"{code}.KQ"
+        df = ticker.history(start=start_date, end=yf_end, auto_adjust=False)
+        if df.empty and is_krx_ticker(c):
+            ticker_code = f"{c}.KQ"
             ticker = yf.Ticker(ticker_code)
-            df = ticker.history(start=start_date, end=end_date, auto_adjust=False)
+            df = ticker.history(start=start_date, end=yf_end, auto_adjust=False)
         if df.empty:
             return pd.Series(dtype=float), pd.Series(dtype=float)
         df.index = pd.to_datetime(df.index).tz_localize(None)
+        df = df[(df.index >= start_date) & (df.index <= end_date)]
+        if df.empty:
+            return pd.Series(dtype=float), pd.Series(dtype=float)
         return df['Close'].dropna(), df['Dividends'].replace(0, pd.NA).dropna()
     except Exception:
         return pd.Series(dtype=float), pd.Series(dtype=float)
@@ -257,6 +352,9 @@ def clear_etf_input():
 # ==========================================
 if st.session_state.run_clicked and not st.session_state.show_settings:
     li = st.session_state.last_inputs
+    ref_cc_badge = ""
+    if st.session_state.sim_result_data and st.session_state.sim_result_data.get('ref_cc_label'):
+        ref_cc_badge = f'<span class="cond-pill highlight">🔄 생활비 기준: {st.session_state.sim_result_data["ref_cc_label"]}</span>'
     st.markdown(
         f"""
         <div class="cond-summary-bar">
@@ -264,6 +362,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings:
             <span class="cond-pill">💰 {li.get('cash', '5,000,000')}원</span>
             <span class="cond-pill">📅 {li.get('period', DEFAULT_PERIOD)}</span>
             <span class="cond-pill">💵 배당 {li.get('div', '재투자')}</span>
+            {ref_cc_badge}
         </div>
         """,
         unsafe_allow_html=True
@@ -282,11 +381,12 @@ if st.session_state.show_settings:
 
         #### 1️⃣ 투자 환경 설정
         * **초기 총 투자금:** 시뮬레이션 시작 시점의 원금을 입력합니다.
-        * **백테스트 기간:** `{DEFAULT_PERIOD}` 또는 `{NOW_KST.year}` 형식으로 설정 가능합니다.
+        * **백테스트 기간:** `{DEFAULT_PERIOD}`, `{NOW_KST.year}`, 또는 `{NOW_KST.year}.1.1~{NOW_KST.year}.12.28` 형식으로 설정 가능합니다.
         * **배당금 처리:** **재투자**(입금 즉시 추가 매수) 또는 **인출(생활비)**(현금 수령) 중 선택합니다.
+        * **일반 종목 생활비 비교(자가배당):** 커버드콜과 일반 종목(삼성전자 등 개별주, KODEX 200 등 일반 ETF)을 함께 선택하고 **인출(생활비)**을 고르면, **첫 번째 커버드콜의 배당 수령일과 인출 금액을 기준**으로 일반 종목도 주식을 자동 매도해 동일 생활비를 인출합니다.
 
         #### 2️⃣ 종목 및 매수 방식 선택
-        * **종목 코드:** 최대 4개 비교 가능 (예: `498400`, `QQQ`, 풍차 전략은 `498400 + 472150`처럼 `+` 사용)
+        * **종목 코드:** 최대 4개 비교 가능 (예: `498400`, `005930`, 풍차 전략은 `498400 + 472150`처럼 `+` 사용)
         * **단일 종목 방식:** 거치식(일괄), 일/주/월 적립식 동시 비교 가능
         * **배당풍차 방식:** 일괄 매수 또는 **4분할/6분할 매수** 테스트
 
@@ -303,8 +403,8 @@ if st.session_state.show_settings:
         """)
 
     with st.expander("🔍 종목 검색 및 자동 추가 (국내/해외)", expanded=False):
-        st.caption("종목명이나 티커(예: QQQ, 삼성전자, 미국배당)를 입력 후 엔터(완료)를 누르세요.")
-        search_kw = st.text_input("종목 검색어 입력", key="search_input_kw", placeholder="예: 삼성전자, QQQ, 타겟데일리")
+        st.caption("종목명이나 티커(예: QQQ, 삼성전자, KODEX 200, 미국배당)를 입력 후 엔터(완료)를 누르세요.")
+        search_kw = st.text_input("종목 검색어 입력", key="search_input_kw", placeholder="예: 삼성전자, KODEX 200, QQQ, 타겟위클리")
 
         if search_kw:
             with st.spinner("검색 중..."):
@@ -494,20 +594,10 @@ if st.session_state.show_settings:
             safe_etf = etf_input if etf_input and etf_input.strip() else "498400, 472150, 498400 + 472150"
 
             try:
-                if '~' in safe_period:
-                    s_str, e_str = safe_period.split('~')
-                    start_dt = pd.to_datetime(s_str.strip().replace('.', '-')) if '.' in s_str else pd.to_datetime(f"{s_str.strip()}-01-01")
-                    end_dt = pd.to_datetime(e_str.strip().replace('.', '-')) + pd.offsets.MonthEnd(0) if '.' in e_str else pd.to_datetime(f"{e_str.strip()}-12-31")
-                else:
-                    if '.' in safe_period:
-                        start_dt = pd.to_datetime(safe_period.strip().replace('.', '-'))
-                        end_dt = start_dt + pd.offsets.MonthEnd(0)
-                    else:
-                        start_dt = pd.to_datetime(f"{safe_period.strip()}-01-01")
-                        end_dt = pd.to_datetime(f"{safe_period.strip()}-12-31")
+                start_dt, end_dt = parse_period_range(safe_period)
             except Exception:
-                start_dt = pd.to_datetime(f"{NOW_KST.year}-01-01")
-                end_dt = pd.to_datetime(f"{NOW_KST.year}-{NOW_KST.month:02d}-01") + pd.offsets.MonthEnd(0)
+                start_dt = pd.Timestamp(year=NOW_KST.year, month=1, day=1)
+                end_dt = pd.Timestamp(year=NOW_KST.year, month=NOW_KST.month, day=1) + pd.offsets.MonthEnd(0)
 
             raw_target_strs = [t.strip().upper() for t in safe_etf.split(',') if t.strip()][:4]
             targets = []
@@ -518,6 +608,7 @@ if st.session_state.show_settings:
             rot_opts = rot_options_input if rot_options_input else ["기본 (적용 안함)"]
 
             for t in raw_target_strs:
+                t_is_cc = is_covered_call_target(t)
                 for rot in rot_opts:
                     pt_val = 0.0
                     pt_suffix = ""
@@ -531,12 +622,18 @@ if st.session_state.show_settings:
                     if '+' in t:
                         for strat in strats_wm:
                             key = f"{t}_{strat}_{pt_val}"
-                            targets.append({'key': key, 'ticker': t, 'strategy': strat, 'pt_val': pt_val, 'name': f"풍차({t}) - {strat}{pt_suffix}"})
+                            targets.append({
+                                'key': key, 'ticker': t, 'strategy': strat, 'pt_val': pt_val,
+                                'is_cc': t_is_cc, 'name': f"풍차({t}) - {strat}{pt_suffix}"
+                            })
                             compare_keys.append(key)
                     else:
                         for strat in strats_single:
                             key = f"{t}_{strat}_{pt_val}"
-                            targets.append({'key': key, 'ticker': t, 'strategy': strat, 'pt_val': pt_val, 'name': f"{get_stock_info(t)} ({strat}){pt_suffix}"})
+                            targets.append({
+                                'key': key, 'ticker': t, 'strategy': strat, 'pt_val': pt_val,
+                                'is_cc': t_is_cc, 'name': f"{get_stock_info(t)} ({strat}){pt_suffix}"
+                            })
                             compare_keys.append(key)
 
             all_tickers_needed = set()
@@ -555,24 +652,72 @@ if st.session_state.show_settings:
                 st.stop()
 
             all_trading_dates = sorted(list(set(d for p, _ in target_raw_data.values() for d in p.index)))
-            processed_data = {tk: (p.reindex(all_trading_dates).ffill(), d.reindex(all_trading_dates).fillna(0.0)) for tk, (p, d) in target_raw_data.items()}
+            processed_data = {
+                tk: (p.reindex(all_trading_dates).ffill(), d.reindex(all_trading_dates).fillna(0.0))
+                for tk, (p, d) in target_raw_data.items()
+            }
+
+            # 유효 데이터가 존재하는 종목 기준으로 첫 번째 커버드콜 및 비커버드콜 동시 선택 여부 확인
+            valid_raw_strs = [
+                t for t in raw_target_strs
+                if all(tk.strip() in processed_data for tk in t.split('+') if tk.strip())
+            ]
+            valid_cc_raws = [t for t in valid_raw_strs if is_covered_call_target(t)]
+            valid_non_cc_raws = [t for t in valid_raw_strs if not is_covered_call_target(t)]
+
+            use_cc_withdrawal_benchmark = (
+                div_action_input == "인출(생활비)"
+                and len(valid_raw_strs) >= 2
+                and len(valid_cc_raws) >= 1
+                and len(valid_non_cc_raws) >= 1
+            )
+            first_cc_raw = valid_cc_raws[0] if use_cc_withdrawal_benchmark else None
+            ref_cc_display_label = (
+                f"풍차({first_cc_raw})" if (first_cc_raw and '+' in first_cc_raw)
+                else (get_stock_info(first_cc_raw) if first_cc_raw else "")
+            )
 
             temp_s = pd.Series(index=all_trading_dates, data=range(len(all_trading_dates)))
-            chart_labels = sorted([d.strftime('%Y/%m/%d') for d in temp_s.groupby([temp_s.index.isocalendar().year, temp_s.index.isocalendar().week]).tail(1).index])
+            chart_labels = sorted([
+                d.strftime('%Y/%m/%d')
+                for d in temp_s.groupby([temp_s.index.isocalendar().year, temp_s.index.isocalendar().week]).tail(1).index
+            ])
 
             all_sim_data = {}
+            # (raw_ticker, strategy, pt_val) -> {payout_date: withdrawn_amount}
+            cc_payout_schedules = {}
+            first_cc_fallback_schedule = None
 
-            for target in targets:
+            # 커버드콜 종목을 먼저 시뮬레이션하여 배당 인출 스케줄을 확보한 뒤 비커버드콜 종목에 적용
+            ordered_targets = (
+                [tg for tg in targets if tg['is_cc']] + [tg for tg in targets if not tg['is_cc']]
+                if use_cc_withdrawal_benchmark else targets
+            )
+
+            for target in ordered_targets:
                 t_key = target['key']
-                t_tickers = [tk.strip() for tk in target['ticker'].split('+') if tk.strip()]
+                raw_expr = target['ticker']
+                t_tickers = [tk.strip() for tk in raw_expr.split('+') if tk.strip()]
                 is_windmill = len(t_tickers) > 1
                 strat = target['strategy']
                 pt_val = target.get('pt_val', 0.0)
-
-                is_windmill_split = is_windmill and strat in ["일괄 매수", "분할 매수 (4분할)", "분할 매수 (6분할)"]
+                is_cc_item = target.get('is_cc', False)
 
                 if any(tk not in processed_data for tk in t_tickers):
                     continue
+
+                is_synthetic_withdraw = bool(use_cc_withdrawal_benchmark and not is_cc_item)
+                ref_withdraw_schedule = {}
+                if is_synthetic_withdraw and first_cc_raw:
+                    ref_withdraw_schedule = (
+                        cc_payout_schedules.get((first_cc_raw, strat, pt_val))
+                        or cc_payout_schedules.get((first_cc_raw, strats_wm[0], pt_val))
+                        or cc_payout_schedules.get((first_cc_raw, strats_single[0], pt_val))
+                        or first_cc_fallback_schedule
+                        or {}
+                    )
+
+                is_windmill_split = is_windmill and strat in ["일괄 매수", "분할 매수 (4분할)", "분할 매수 (6분할)"]
 
                 if is_windmill_split:
                     if "4분할" in strat: N_splits = 4
@@ -581,16 +726,21 @@ if st.session_state.show_settings:
                     invest_dates_set = set()
                 else:
                     N_splits = 1
-                    if strat == "거치식 (일괄 매수)": invest_dates_set = {all_trading_dates[0]}
-                    elif strat == "적립식 (매일)": invest_dates_set = set(all_trading_dates)
-                    elif strat == "적립식 (매주)": invest_dates_set = set(temp_s.groupby([temp_s.index.isocalendar().year, temp_s.index.isocalendar().week]).head(1).index)
-                    else: invest_dates_set = set(temp_s.groupby([temp_s.index.year, temp_s.index.month]).head(1).index)
+                    if strat == "거치식 (일괄 매수)":
+                        invest_dates_set = {all_trading_dates[0]}
+                    elif strat == "적립식 (매일)":
+                        invest_dates_set = set(all_trading_dates)
+                    elif strat == "적립식 (매주)":
+                        invest_dates_set = set(temp_s.groupby([temp_s.index.isocalendar().year, temp_s.index.isocalendar().week]).head(1).index)
+                    else:
+                        invest_dates_set = set(temp_s.groupby([temp_s.index.year, temp_s.index.month]).head(1).index)
 
                 reserve_cash, available_cash, staged_cash = (0.0, 0.0, INITIAL_CASH) if is_windmill_split else (INITIAL_CASH, 0.0, 0.0)
                 total_shares, total_withdrawn, total_dividend = 0, 0.0, 0.0
                 total_realized_profit = 0.0
 
                 history, summary, asset_by_date, monthly_data = [], [], {}, {}
+                recorded_payouts = {}
                 prev_asset = INITIAL_CASH
                 reinvest_flag, windmill_swap_pending, pending_profit_reinvest = False, False, False
                 current_idx = 0
@@ -634,7 +784,11 @@ if st.session_state.show_settings:
 
                     month_str = date.strftime('%Y.%m')
                     if month_str not in monthly_data:
-                        monthly_data[month_str] = {'div_per_share': 0.0, 'div_total': 0.0, 'end_asset': 0.0, 'end_price': 0.0}
+                        monthly_data[month_str] = {
+                            'div_per_share': 0.0, 'div_total': 0.0,
+                            'withdrawn_total': 0.0, 'sold_shares': 0,
+                            'end_asset': 0.0, 'end_price': 0.0
+                        }
 
                     if windmill_swap_pending:
                         sell_amount = total_shares * price
@@ -643,7 +797,7 @@ if st.session_state.show_settings:
 
                         history.append({
                             '날짜': date.strftime('%Y/%m/%d'), '구분': '풍차매도', '종목': current_ticker,
-                            '단가': float(price), '수량': int(total_shares), '거래금액': sell_amount,
+                            '단가': float(price), '수량': int(total_shares), '거래금액': float(sell_amount),
                             '현금잔고': float(reserve_cash + available_cash + staged_cash + sell_amount),
                             '총자산': float(reserve_cash + available_cash + staged_cash + sell_amount)
                         })
@@ -683,17 +837,25 @@ if st.session_state.show_settings:
 
                     if date in pending_dividends:
                         for p_div in pending_dividends[date]:
-                            amt = p_div['amount']
-                            action_gubun = '배당금(입금)' if div_action_input == "재투자" else '배당금(인출)'
+                            amt = float(p_div['amount'])
                             if div_action_input == "재투자":
+                                action_gubun = '배당금(입금)'
                                 if is_windmill_split:
                                     staged_cash += amt
                                     scheduled_buys[date] = scheduled_buys.get(date, 0.0) + amt
                                 else:
                                     available_cash += amt
                                     reinvest_flag = True
+                            elif is_synthetic_withdraw:
+                                # 비커버드콜 비교 종목의 자체 분기/연배당은 계좌 현금으로 입금되어 생활비 인출 재원으로 활용
+                                action_gubun = '배당금(입금)'
+                                available_cash += amt
                             else:
+                                action_gubun = '배당금(인출)'
                                 total_withdrawn += amt
+                                monthly_data[month_str]['withdrawn_total'] += amt
+                                recorded_payouts[date] = recorded_payouts.get(date, 0.0) + amt
+
                             history.append({
                                 '날짜': date.strftime('%Y/%m/%d'), '구분': action_gubun, '종목': p_div['ticker'],
                                 '단가': p_div['div_per_share'], '수량': p_div['shares'], '거래금액': amt,
@@ -768,6 +930,43 @@ if st.session_state.show_settings:
                                 })
                         pending_profit_reinvest = False
 
+                    # 기준 커버드콜 배당 수령 시점에 맞춰 비커버드콜 종목 주식 매도 및 동일 생활비 인출
+                    if is_synthetic_withdraw and date in ref_withdraw_schedule and not pd.isna(price) and price > 0:
+                        target_withdraw_amt = float(ref_withdraw_schedule[date])
+                        if target_withdraw_amt > 0:
+                            if available_cash < target_withdraw_amt and total_shares > 0:
+                                shortfall = target_withdraw_amt - available_cash
+                                shares_to_sell = min(int(total_shares), int(math.ceil(shortfall / float(price))))
+                                if shares_to_sell > 0:
+                                    sell_amount = float(shares_to_sell * price)
+                                    realized_profit = sell_amount - (shares_to_sell * avg_buy_price)
+                                    total_realized_profit += realized_profit
+                                    total_shares -= shares_to_sell
+                                    if total_shares == 0:
+                                        avg_buy_price = 0.0
+                                    available_cash += sell_amount
+                                    monthly_data[month_str]['sold_shares'] += shares_to_sell
+
+                                    history.append({
+                                        '날짜': date.strftime('%Y/%m/%d'), '구분': '생활비매도', '종목': current_ticker,
+                                        '단가': float(price), '수량': int(shares_to_sell), '거래금액': sell_amount,
+                                        '현금잔고': float(reserve_cash + available_cash + staged_cash),
+                                        '총자산': float(reserve_cash + available_cash + staged_cash + (total_shares * price))
+                                    })
+
+                            withdraw_amt = min(available_cash, target_withdraw_amt)
+                            if withdraw_amt > 0:
+                                available_cash -= withdraw_amt
+                                total_withdrawn += withdraw_amt
+                                monthly_data[month_str]['withdrawn_total'] += withdraw_amt
+
+                                history.append({
+                                    '날짜': date.strftime('%Y/%m/%d'), '구분': '생활비(인출)', '종목': current_ticker,
+                                    '단가': float(price), '수량': int(total_shares), '거래금액': float(withdraw_amt),
+                                    '현금잔고': float(reserve_cash + available_cash + staged_cash),
+                                    '총자산': float(reserve_cash + available_cash + staged_cash + (total_shares * price))
+                                })
+
                     if pt_val > 0.0:
                         if total_shares > 0 and avg_buy_price > 0:
                             current_return = (price - avg_buy_price) / avg_buy_price
@@ -818,6 +1017,11 @@ if st.session_state.show_settings:
                         })
                         prev_asset = cur_asset
 
+                if use_cc_withdrawal_benchmark and raw_expr == first_cc_raw:
+                    cc_payout_schedules[(raw_expr, strat, pt_val)] = recorded_payouts
+                    if first_cc_fallback_schedule is None:
+                        first_cc_fallback_schedule = recorded_payouts
+
                 last_eval_asset = float(reserve_cash + available_cash + staged_cash + (total_shares * float(processed_data[current_ticker][0][all_trading_dates[-1]])))
                 history.append({
                     '날짜': all_trading_dates[-1].strftime('%Y/%m/%d'), '구분': '최종평가', '종목': current_ticker,
@@ -830,8 +1034,14 @@ if st.session_state.show_settings:
                     m_data = monthly_data[m_str]
                     div_yield = (m_data['div_per_share'] / m_data['end_price'] * 100) if m_data['end_price'] > 0 else 0.0
                     monthly_list.append({
-                        '기간': m_str, '주당배당': m_data['div_per_share'], '배당률': div_yield,
-                        '배당합계': m_data['div_total'], '기말자산': m_data['end_asset'], '증감': m_data['end_asset'] - prev_m_asset
+                        '기간': m_str,
+                        '주당배당': m_data['div_per_share'],
+                        '배당률': div_yield,
+                        '배당합계': m_data['div_total'],
+                        '인출합계': m_data['withdrawn_total'],
+                        '매도수량': int(m_data['sold_shares']),
+                        '기말자산': m_data['end_asset'],
+                        '증감': m_data['end_asset'] - prev_m_asset
                     })
                     prev_m_asset = m_data['end_asset']
 
@@ -845,6 +1055,8 @@ if st.session_state.show_settings:
                     'chart_values': [asset_by_date.get(lbl, INITIAL_CASH) for lbl in chart_labels],
                     'final_asset': last_eval_asset,
                     'div_action': div_action_input,
+                    'is_synthetic_withdraw': is_synthetic_withdraw,
+                    'ref_cc_name': ref_cc_display_label if is_synthetic_withdraw else "",
                     'initial_cash': INITIAL_CASH,
                     'total_dividend': total_dividend,
                     'total_realized_profit': total_realized_profit,
@@ -857,7 +1069,8 @@ if st.session_state.show_settings:
                 'initial_cash': INITIAL_CASH,
                 'compare_keys': [k for k in compare_keys if k in all_sim_data],
                 'labels': chart_labels,
-                'all_data': all_sim_data
+                'all_data': all_sim_data,
+                'ref_cc_label': ref_cc_display_label if use_cc_withdrawal_benchmark else ""
             }
             st.session_state.run_clicked, st.session_state.show_settings = True, False
             st.rerun()
@@ -1012,6 +1225,17 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                 padding-right: 28px;
                 line-height: 1.35;
                 word-break: keep-all;
+            }
+            .ref-note {
+                font-size: 11px;
+                color: #c2410c;
+                background: #fff7ed;
+                border: 1px solid #fed7aa;
+                border-radius: 6px;
+                padding: 3px 7px;
+                margin: -4px 0 8px 0;
+                font-weight: 600;
+                line-height: 1.3;
             }
             .close-btn {
                 position: absolute;
@@ -1339,7 +1563,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
             </div>
             <div class="table-wrapper">
                 <table id="monthly-table">
-                    <thead>
+                    <thead id="monthly-thead">
                         <tr><th>기간</th><th>주당배당</th><th>배당률</th><th>배당합계</th><th>기말자산</th><th>증감</th></tr>
                     </thead>
                     <tbody id="monthly-tbody"></tbody>
@@ -1505,13 +1729,21 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
 
                 const realizedColor = item.total_realized_profit > 0 ? '#dc2626' : (item.total_realized_profit < 0 ? '#2563eb' : '#475569');
                 const realizedSign = item.total_realized_profit > 0 ? '+' : '';
+                const refNoteHtml = (item.is_synthetic_withdraw && item.ref_cc_name)
+                    ? `<div class="ref-note">🔄 ${item.ref_cc_name} 인출 기준 주식 매도</div>`
+                    : '';
+                const withdrawnRowHtml = isWithdrawal
+                    ? `<div class="card-row"><span>총 인출금</span><span style="color:#c2410c; font-weight:700;">${fmt(item.total_withdrawn)}</span></div>`
+                    : '';
 
                 return `<div class="card" id="card-${i}" onclick="selectItem(${i})" style="border-top-color: ${c};">
                     <span class="close-btn" title="전략 제외" onclick="removeCard(${i}, event)">&times;</span>
                     <h3>${item.name}</h3>
+                    ${refNoteHtml}
                     <div class="card-row"><span>초기 투자금</span><strong>${fmt(item.initial_cash)}</strong></div>
                     <div class="card-row"><span>총 배당금</span><span style="color:#d97706; font-weight:700;">+${fmt(item.total_dividend)}</span></div>
                     <div class="card-row"><span>총 매매차익</span><span style="color:${realizedColor}; font-weight:700;">${realizedSign}${fmt(item.total_realized_profit)}</span></div>
+                    ${withdrawnRowHtml}
                     <div class="card-row"><span>${isWithdrawal ? '평가 자산' : '최종 자산'}</span><strong>${fmt(item.final_asset)}</strong></div>
                     <div class="card-row"><span>총 수익금</span><span style="color:${item.total_profit >= 0 ? '#dc2626' : '#2563eb'}; font-weight:700;">${item.total_profit >= 0 ? '+' : ''}${fmt(item.total_profit)} (${item.profit_rate.toFixed(2)}%)</span></div>
                 </div>`;
@@ -1716,6 +1948,13 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
             if (activeKeys.length === 0) return;
             const d = data[activeKeys[currentIndex]];
 
+            const monthlyThead = document.getElementById('monthly-thead');
+            if (d.is_synthetic_withdraw) {
+                monthlyThead.innerHTML = '<tr><th>기간</th><th>주당배당</th><th>매도수량</th><th>인출합계</th><th>기말자산</th><th>증감</th></tr>';
+            } else {
+                monthlyThead.innerHTML = '<tr><th>기간</th><th>주당배당</th><th>배당률</th><th>배당합계</th><th>기말자산</th><th>증감</th></tr>';
+            }
+
             let monthlyData = d.monthly_summary.slice();
             if (document.getElementById('sort-select-monthly').value === 'desc') monthlyData.reverse();
 
@@ -1723,6 +1962,20 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                 const diffColor = m.증감 > 0 ? '#dc2626' : (m.증감 < 0 ? '#2563eb' : '#334155');
                 const diffSign = m.증감 > 0 ? '+' : '';
                 const perShare = m.주당배당 > 0 ? Math.floor(m.주당배당).toLocaleString() : '-';
+
+                if (d.is_synthetic_withdraw) {
+                    const soldText = (m.매도수량 && m.매도수량 > 0) ? `${m.매도수량.toLocaleString()}주` : '-';
+                    const withdrawText = (m.인출합계 && m.인출합계 > 0) ? fmtMan(m.인출합계) : '-';
+                    return `<tr>
+                        <td style="font-weight:600;">${fmtPeriodMobile(m.기간)}</td>
+                        <td>${perShare}</td>
+                        <td style="color:#1d4ed8; font-weight:600;">${soldText}</td>
+                        <td style="color:#c2410c; font-weight:700;">${withdrawText}</td>
+                        <td style="font-weight:700;">${fmtMan(m.기말자산)}</td>
+                        <td style="color:${diffColor}; font-weight:700;">${diffSign}${fmtMan(m.증감)}</td>
+                    </tr>`;
+                }
+
                 return `<tr>
                     <td style="font-weight:600;">${fmtPeriodMobile(m.기간)}</td>
                     <td>${perShare}</td>
@@ -1753,9 +2006,22 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                     const bClass = getBadgeClass(h.구분);
                     const isDiv = h.구분.includes('배당금');
                     const isEval = h.구분.includes('최종평가');
-                    const unitLabel = isDiv ? '주당 분배금' : (isEval ? '평가단가' : '단가');
-                    const amtText = h.거래금액 > 0 ? ((isDiv ? '+' : '') + fmt(h.거래금액)) : '보유 평가';
-                    const amtColor = isDiv ? '#d97706' : (h.구분.includes('수익실현') || h.구분.includes('매도') ? '#1d4ed8' : '#0f172a');
+                    const isLivingWithdraw = h.구분 === '생활비(인출)';
+
+                    let unitText = '';
+                    let amtText = '';
+                    let amtColor = '#0f172a';
+
+                    if (isLivingWithdraw) {
+                        unitText = `기준 배당 매칭 인출 (잔여 ${h.수량.toLocaleString()}주)`;
+                        amtText = `-${fmt(h.거래금액)}`;
+                        amtColor = '#c2410c';
+                    } else {
+                        const unitLabel = isDiv ? '주당 분배금' : (isEval ? '평가단가' : '단가');
+                        unitText = `${unitLabel} ${fmt(h.단가)} × ${h.수량.toLocaleString()}주`;
+                        amtText = h.거래금액 > 0 ? ((isDiv ? '+' : '') + fmt(h.거래금액)) : '보유 평가';
+                        amtColor = isDiv ? '#d97706' : (h.구분.includes('수익실현') || h.구분.includes('매도') ? '#1d4ed8' : '#0f172a');
+                    }
 
                     return `<div class="h-card">
                         <div class="h-top">
@@ -1766,7 +2032,7 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                             <span class="h-date">${h.날짜}</span>
                         </div>
                         <div class="h-mid">
-                            <span class="h-unit">${unitLabel} ${fmt(h.단가)} × ${h.수량.toLocaleString()}주</span>
+                            <span class="h-unit">${unitText}</span>
                             <span class="h-amt" style="color:${amtColor};">${amtText}</span>
                         </div>
                         <div class="h-foot">
@@ -1776,16 +2042,25 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
                     </div>`;
                 }).join('');
             } else {
-                document.getElementById('tbody').innerHTML = visibleHistory.map(h => `<tr>
-                    <td>${h.날짜}</td>
-                    <td><span class="badge ${getBadgeClass(h.구분)}">${h.구분}</span></td>
-                    <td style="color:#475569; font-weight:600;">${h.종목}</td>
-                    <td>${fmt(h.단가)}</td>
-                    <td>${h.수량.toLocaleString()}</td>
-                    <td style="font-weight:600;">${h.거래금액 > 0 ? fmt(h.거래금액) : '-'}</td>
-                    <td>${fmt(h.현금잔고)}</td>
-                    <td><strong>${fmt(h.총자산)}</strong></td>
-                </tr>`).join('');
+                document.getElementById('tbody').innerHTML = visibleHistory.map(h => {
+                    const isLivingWithdraw = h.구분 === '생활비(인출)';
+                    const unitCol = isLivingWithdraw ? '-' : fmt(h.단가);
+                    const qtyCol = isLivingWithdraw ? `잔여 ${h.수량.toLocaleString()}` : h.수량.toLocaleString();
+                    const amtCol = isLivingWithdraw
+                        ? `<span style="color:#c2410c;">-${fmt(h.거래금액)}</span>`
+                        : (h.거래금액 > 0 ? fmt(h.거래금액) : '-');
+
+                    return `<tr>
+                        <td>${h.날짜}</td>
+                        <td><span class="badge ${getBadgeClass(h.구분)}">${h.구분}</span></td>
+                        <td style="color:#475569; font-weight:600;">${h.종목}</td>
+                        <td>${unitCol}</td>
+                        <td>${qtyCol}</td>
+                        <td style="font-weight:600;">${amtCol}</td>
+                        <td>${fmt(h.현금잔고)}</td>
+                        <td><strong>${fmt(h.총자산)}</strong></td>
+                    </tr>`;
+                }).join('');
             }
 
             resizeIframe();
@@ -1808,10 +2083,10 @@ if st.session_state.run_clicked and not st.session_state.show_settings and st.se
         }
 
         function getBadgeClass(type) {
-            if (type.includes('풍차매도') || type.includes('수익실현')) return 'sell';
+            if (type.includes('풍차매도') || type.includes('수익실현') || type.includes('생활비매도')) return 'sell';
             if (type.includes('배당재투자') || type.includes('재매수')) return 'reinvest';
             if (type.includes('월말평가')) return 'eval-month';
-            if (type.includes('배당금(인출)')) return 'withdraw';
+            if (type.includes('배당금(인출)') || type.includes('생활비(인출)')) return 'withdraw';
             if (type.includes('배당금(입금)')) return 'div';
             if (type.includes('최종평가')) return 'eval';
             return 'buy';
